@@ -1,0 +1,13 @@
+{
+  "version": "0.10.0",
+  "files": {
+    "miauyogurt-linux-x64.zip": {
+      "size": 909083,
+      "sha256": "f51190e971635f7418c9296e07a8606856e2e07089b726730036f684685dd90c"
+    },
+    "miauyogurt-windows-x64.zip": {
+      "size": 1198426,
+      "sha256": "8fda79816f56dc84caa89bfba025be2fe14c7ad344ac11ada72084e20d6ea953"
+    }
+  }
+}
