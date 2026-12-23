@@ -1,34 +1,30 @@
 #!/usr/bin/env fish
 # Compila MiauYogurt y arma los zip instalables para Blender (Linux y Windows).
-# Requisitos (CachyOS):  sudo pacman -S --needed rustup mingw-w64-gcc zip
+# Requisitos (CachyOS):  sudo pacman -S --needed rustup mingw-w64-gcc python
 #                        rustup target add x86_64-pc-windows-gnu
-# Uso:  ./build.fish          (los dos)      ./build.fish linux      ./build.fish windows
+# Uso:  ./build.fish                  los dos zip, en dist/
+#       ./build.fish linux            solo uno (o: windows)
+#       ./build.fish publicar         los dos, y deja release/ listo para subir a GitHub
 
-set -g root (realpath (status dirname))
-set -g ver (string match -r -g '^version = "(.*)"' < $root/addon/blender_manifest.toml)[1]
-set which $argv[1]
-test -z "$which"; and set which todos
-mkdir -p $root/dist
-
-function empaquetar -a plataforma binario nombre
-    set tmp (mktemp -d)
-    cp $root/addon/__init__.py $tmp/
-    sed "s/PLATFORM/$plataforma/" $root/addon/blender_manifest.toml > $tmp/blender_manifest.toml
-    cp $binario $tmp/$nombre
-    set out $root/dist/miauyogurt-$ver-$plataforma.zip
-    rm -f $out
-    pushd $tmp; zip -q -9 $out *; popd
-    rm -rf $tmp
-    echo "listo: $out"
+set -l root (path resolve (status dirname))
+set -l que todos
+if set -q argv[1]
+    set que $argv[1]
+end
+if not contains -- $que todos linux windows publicar
+    echo "Uso: ./build.fish [todos|linux|windows|publicar]" >&2
+    exit 1
 end
 
-pushd $root/core
-if contains $which todos linux
+cd $root/core; or exit 1
+if contains -- $que todos publicar linux
     cargo build --release --features python; or exit 1
-    empaquetar linux-x64 target/release/libmiauyogurt_core.so miauyogurt_core.so
+    python3 $root/empaquetar.py linux-x64 target/release/libmiauyogurt_core.so; or exit 1
 end
-if contains $which todos windows
+if contains -- $que todos publicar windows
     cargo build --release --features python --target x86_64-pc-windows-gnu; or exit 1
-    empaquetar windows-x64 target/x86_64-pc-windows-gnu/release/miauyogurt_core.dll miauyogurt_core.pyd
+    python3 $root/empaquetar.py windows-x64 target/x86_64-pc-windows-gnu/release/miauyogurt_core.dll; or exit 1
 end
-popd
+if test $que = publicar
+    python3 $root/empaquetar.py --publicar; or exit 1
+end

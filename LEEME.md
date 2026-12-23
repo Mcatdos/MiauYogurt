@@ -1,4 +1,4 @@
-# MiauYogurt 0.9.0
+# MiauYogurt 0.10.0
 
 Solver MPM (Rust) para Blender 5.3: yogurt y cremas (Herschel-Bulkley), líquidos, agua con
 espuma, slime y varios fluidos distintos que se mezclan. Colisiones exactas con las mallas
@@ -9,11 +9,62 @@ Blender → Editar → Preferencias → Extensiones → flecha arriba a la derec
 y elegir el zip de tu sistema (`linux-x64` o `windows-x64`). Si ya tenías una versión anterior,
 **cierra y vuelve a abrir Blender** después de instalar (el solver viejo se queda cargado).
 
+## Actualizar
+Desde la 0.10.0 el addon se actualiza solo: al abrir Blender busca en este repositorio si hay una
+versión nueva, la baja, comprueba tamaño y SHA-256, prueba que el solver cargue en tu equipo y la
+instala. Se usa desde el siguiente arranque de Blender. No instala nada mientras horneas o
+renderizas, y si algo falla se queda la versión que tenías.
+- Necesita *Preferencias → Sistema → Red → Permitir acceso en línea* (Blender lo trae apagado).
+- A mano: panel *MiauYogurt → Actualizaciones → Buscar actualizaciones*. Ahí mismo se apaga lo automático.
+- De la 0.9.0 o anterior a esta hay que instalar el zip una vez: esas no traen actualizador.
+
 ## Compilar (CachyOS, shell fish)
-    sudo pacman -S --needed rustup mingw-w64-gcc zip
+    sudo pacman -S --needed rustup mingw-w64-gcc python
     rustup default stable
     rustup target add x86_64-pc-windows-gnu
     ./build.fish            # deja los dos zip en dist/
+    ./build.fish publicar   # además deja release/ listo para subir
+
+Para publicar una versión: subir el número en `core/Cargo.toml` y `addon/blender_manifest.toml`,
+correr `./build.fish publicar` y subir `release/` completa **en un solo commit** (el actualizador lee
+`release/manifest.json` y el zip del mismo commit). En Windows: `build.bat`.
+
+Pruebas: `cd core; cargo test --release`
+
+## 0.10.0: auditoría completa y actualizador
+**Simulación**
+- Los grifos (fuentes de flujo) echaban ~20 % más líquido del debido desde la 0.9.0. Ahora sale
+  el volumen que corresponde a su velocidad y tamaño (medido: 1.01 del ideal; antes, 1.20).
+  **Un chorro horneado antes se verá algo más delgado**; si lo quieres como estaba, agranda la fuente.
+- Un grifo con el objeto escalado (sin *Aplicar escala*) emitía fuera de su propia malla.
+- Una fuente animada que se encogía metía todas sus partículas en el hueco que quedaba y el fluido
+  explotaba; con escala 0 las ponía todas en un punto.
+- Con el solver SPH, las fuentes con caras alineadas perdían una capa diagonal de partículas.
+- Una partícula con valores rotos ya no contagia al resto del fluido.
+- Un colisionador deformable que se queda sin caras deja de chocar (antes se quedaba el último).
+- *Hilos* se aplicaba una sola vez por sesión de Blender; ahora vale en cada horneado.
+
+**Que no se cierre Blender ni se pierda trabajo**
+- Un fallo interno del solver cerraba Blender entero. Ahora sale como mensaje de error.
+- Si la simulación no cabe en la memoria, avisa antes de empezar en vez de dejar que el sistema
+  mate a Blender.
+- Deshacer, cambiar de escena, de carpeta o de rango a mitad del horneado ya no lo rompe ni
+  manda cuadros a otro sitio. Abrir otro archivo lo detiene bien.
+- No se puede hornear y mallar a la vez (el horneado borraba lo que se estaba mallando).
+- Si falla la malla de un cuadro, la simulación sigue.
+- *Borrar caché* pide confirmación, y ahora borra también las mallas (se quedaban ocupando disco).
+- Cachés dañadas o a medias se rehacen en vez de cargarse.
+
+**Lo demás**
+- Borrar de la escena el objeto de resultado lo dejaba perdido para siempre: ahora vuelve al hornear.
+- Preparar un horneado con objetos animados recargaba y mallaba la caché vieja en cada cuadro.
+- La malla del último cuadro ya no congela la ventana.
+- En un archivo sin guardar, la caché iba a la carpeta desde donde se abrió Blender; ahora va a la
+  temporal, con aviso.
+- Avisos claros para dominio borrado o plano, fuente vacía, enorme o fuera del dominio, y carpeta
+  sin permiso. Si hay error, la línea de tiempo vuelve a donde estaba.
+- `bpy.ops.miauyogurt.bake()` y `build_meshes()` funcionan sin interfaz (`blender -b`).
+- `build.bat` deja un zip instalable.
 
 ## 0.9.0: que el líquido se vea menos falso
 - **Gotas finas** (*Mallado → Gotas finas*, 6 por defecto): los grupos sueltos de hasta 6
