@@ -1,0 +1,28 @@
+[package]
+name = "miauyogurt_core"
+version = "0.9.0"
+edition = "2021"
+
+[lib]
+name = "miauyogurt_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+glam = "0.29"
+rayon = "1.10"
+pyo3 = { version = "0.23", features = ["abi3-py311", "generate-import-lib"], optional = true }
+# alternativas: mallador splashsurf (MIT) y solver SPH salva3d (Apache-2.0)
+salva3d = { version = "0.11.0", features = ["parallel"], optional = true }
+splashsurf_lib = { version = "0.14.1", optional = true }
+
+[features]
+default = ["splashsurf", "salva"]
+salva = ["dep:salva3d"]
+splashsurf = ["dep:splashsurf_lib"]
+python = ["pyo3", "pyo3/extension-module"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
