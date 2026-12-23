@@ -315,7 +315,8 @@ impl Foam {
             if fp.bubbles <= 0.0 || self.parts.len() >= p.max_particles {
                 continue;
             }
-            let want = fp.bubbles * dt;
+            let room = p.max_particles - self.parts.len();
+            let want = (fp.bubbles * dt).min(room as f32);
             let mut n = want.floor() as usize;
             if rng.f() < want - n as f32 {
                 n += 1;

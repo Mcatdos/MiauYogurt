@@ -687,7 +687,9 @@ pub fn sample_lattice_j(tris: &[Tri], h: f32, seed: u64, jitter: f32) -> (Vec<Ve
             for i in 0..nxp {
                 let jit = (Vec3::new(rng.f(), rng.f(), rng.f()) - Vec3::splat(0.5)) * jitter;
                 let p = lo + (Vec3::new(i as f32, j as f32, k as f32) + Vec3::splat(0.5) + jit) * h;
-                let pd = p.as_dvec3();
+                // el rayo va un pelo corrido: en una red exacta pasaría justo por las aristas que
+                // comparten dos triángulos y contaría el cruce dos veces
+                let pd = p.as_dvec3() + DVec3::new(0.0, 1.37e-4, 2.71e-4) * h as f64;
                 hits.clear();
                 for &ti in b {
                     let t = &tris[ti as usize];

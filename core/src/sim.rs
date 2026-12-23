@@ -695,7 +695,15 @@ impl Sim {
         }
         let mut cell_pt = vec![Vec3::NAN; lat.n[0] * lat.n[1] * lat.n[2]];
         for (pl, &c) in points.iter().zip(&pcells) {
-            cell_pt[c as usize] = pose0.transform_point3(*pl);
+            // el grifo emite en cualquier punto de la celda: el hueco se mide desde su centro
+            // (nada dentro de la celda queda a más de 0.87 separaciones)
+            cell_pt[c as usize] = if inflow && self.backend != 1 {
+                let c = c as usize;
+                let g = Vec3::new((c / (lat.n[1] * lat.n[2])) as f32, (c / lat.n[2] % lat.n[1]) as f32, (c % lat.n[2]) as f32);
+                lat.lo + (g + Vec3::splat(0.5)) * lat.h
+            } else {
+                pose0.transform_point3(*pl)
+            };
         }
         let center = if points.is_empty() { Vec3::ZERO } else { points.iter().copied().sum::<Vec3>() / points.len() as f32 };
         let mut poses = BTreeMap::new();
@@ -776,6 +784,12 @@ impl Sim {
                 (s.pose0, s.pose0)
             };
             let m = if m0 == m1 { m0 } else { m0 * (1.0 - alpha) + m1 * alpha };
+            // una fuente que se encoge suelta solo la parte de la red que cabe en su nuevo
+            // tamaño; aplastada (escala 0) no suelta nada
+            let fit = (m.determinant() / s.pose0.determinant()).abs();
+            if !(fit > 1e-6) {
+                continue;
+            }
             if s.inflow {
                 // ocupación de la red de la fuente con las partículas que ya existen
                 s.occ.iter_mut().for_each(|w| *w = 0);
@@ -828,17 +842,26 @@ impl Sim {
                 Vec3::ZERO
             };
             let center = m.transform_point3(s.center);
+            let inv0 = s.pose0.inverse();
             let mut mix = Vec4::ZERO;
             mix[s.mat as usize] = 1.0;
             for (&pl, &cell) in s.points.iter().zip(&s.cells) {
                 if s.inflow && s.occ[(cell >> 6) as usize] >> (cell & 63) & 1 == 1 {
                     continue; // ya hay material ahí
                 }
+                // siempre las mismas celdas para el mismo tamaño
+                if fit < 0.999 && (cell.wrapping_mul(0x9E37_79B1) >> 8) as f32 >= fit * 16_777_216.0 {
+                    continue;
+                }
                 // las fuentes de flujo rellenan los mismos huecos cuadro tras cuadro: con la
                 // misma posición saldrían columnas perfectas. Cada tanda se mueve al azar
                 // dentro de su subcelda (el SPH necesita la red exacta)
+                // (en el espacio de muestreo: en el local, la escala del objeto agrandaría el salto)
                 let pl = if s.inflow && self.backend != 1 {
-                    pl + (Vec3::new(rng.f(), rng.f(), rng.f()) - Vec3::splat(0.5)) * s.lat.h
+                    let c = cell as usize;
+                    let (i, j, k) = (c / (s.lat.n[1] * s.lat.n[2]), c / s.lat.n[2] % s.lat.n[1], c % s.lat.n[2]);
+                    let q = s.lat.lo + (Vec3::new(i as f32, j as f32, k as f32) + Vec3::new(rng.f(), rng.f(), rng.f())) * s.lat.h;
+                    inv0.transform_point3(q)
                 } else {
                     pl
                 };
@@ -1684,6 +1707,14 @@ impl Sim {
                             }
                         }
                     }
+                }
+                // una partícula con valores rotos no debe contagiar a la rejilla: se queda donde
+                // estaba, en reposo
+                if !(xn.is_finite() && nv.is_finite() && nc.is_finite()) {
+                    pt.x = if pt.x.is_finite() { pt.x.clamp(lo, hi) } else { (lo + hi) * 0.5 };
+                    (pt.v, pt.c, pt.be, pt.j) = (Vec3::ZERO, Mat3::ZERO, Mat3::IDENTITY, 1.0);
+                    (pt.cn, pt.cd, pt.c2d, pt.c3d) = (Vec3::ZERO, f32::INFINITY, f32::INFINITY, f32::INFINITY);
+                    return (0.0, 0.0);
                 }
                 pt.v = nv;
                 pt.c = nc;

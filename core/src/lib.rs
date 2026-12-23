@@ -42,6 +42,8 @@ mod py {
     #[pyclass]
     struct Solver {
         sim: Sim,
+        /// hilos propios si se pidió un número (el grupo global de rayon solo se puede fijar una vez)
+        pool: Option<rayon::ThreadPool>,
     }
 
     #[pymethods]
@@ -68,8 +70,14 @@ mod py {
                 "SALVA" => return Err(PyValueError::new_err("este módulo se compiló sin salva (solver SPH)")),
                 _ => return Err(PyValueError::new_err("solver desconocido (MPM o SALVA)")),
             };
-            if threads > 0 {
-                let _ = rayon::ThreadPoolBuilder::new().num_threads(threads).build_global();
+            let pool = if threads > 0 {
+                Some(rayon::ThreadPoolBuilder::new().num_threads(threads.min(256)).build()
+                    .map_err(|e| PyValueError::new_err(format!("no se pudieron crear los hilos: {e}")))?)
+            } else {
+                None
+            };
+            if ![origin.0, origin.1, origin.2, size.0, size.1, size.2].iter().all(|v| v.is_finite()) {
+                return Err(PyValueError::new_err("el dominio tiene medidas que no son números"));
             }
             let p = Params {
                 density: density.max(1.0), shear_modulus: shear_modulus.max(1.0), sound_speed, yield_stress: yield_stress.max(0.0),
@@ -88,7 +96,7 @@ mod py {
             CANCEL.store(false, Ordering::Relaxed);
             let mut sim = Sim::new(o, s, res, p);
             sim.backend = backend;
-            Ok(Solver { sim })
+            Ok(Solver { sim, pool })
         }
 
         /// Registra otro fluido y devuelve su número (el principal es el 0). Caben 4.
@@ -197,7 +205,8 @@ mod py {
             let pts: Vec<FieldPoint> = v.chunks_exact(12).map(|c| FieldPoint {
                 pos: Vec3::new(c[0], c[1], c[2]), radius: c[3], force: Vec3::new(c[4], c[5], c[6]),
                 vel: Vec3::new(c[7], c[8], c[9]), strength: c[10], bubbles: c[11],
-            }).filter(|p| p.pos.is_finite() && p.force.is_finite() && p.vel.is_finite()).collect();
+            }).filter(|p| p.pos.is_finite() && p.force.is_finite() && p.vel.is_finite()
+                && p.radius.is_finite() && p.strength.is_finite() && p.bubbles.is_finite()).collect();
             let n = pts.len();
             self.sim.fields.add_frame(frame, pts);
             n
@@ -205,8 +214,11 @@ mod py {
 
         /// Simula un cuadro sin bloquear el GIL de Blender.
         fn step_frame(&mut self, py: Python<'_>, frame: i32, frame_dt: f32) -> u32 {
-            let sim = &mut self.sim;
-            py.allow_threads(|| sim.step_frame(frame, frame_dt))
+            let (sim, pool) = (&mut self.sim, &self.pool);
+            py.allow_threads(|| match pool {
+                Some(p) => p.install(|| sim.step_frame(frame, frame_dt)),
+                None => sim.step_frame(frame, frame_dt),
+            })
         }
 
         fn positions<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
@@ -386,7 +398,7 @@ mod py {
     fn miauyogurt_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<Solver>()?;
         m.add("__version__", env!("CARGO_PKG_VERSION"))?;
-        m.add("API", 9)?;
+        m.add("API", 10)?;
         m.add("HAS_SPLASH", cfg!(feature = "splashsurf"))?;
         m.add("HAS_SALVA", cfg!(feature = "salva"))?;
         m.add("MAX_FLUIDS", crate::sim::NMAT)?;
