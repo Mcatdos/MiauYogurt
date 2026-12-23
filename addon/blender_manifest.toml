@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "miauyogurt"
-version = "0.9.0"
+version = "0.10.0"
 name = "MiauYogurt"
 tagline = "Solver MPM: yogurt, cremas, agua con espuma, slime y mezclas"
 maintainer = "mcatdos"
@@ -14,3 +14,4 @@ platforms = ["PLATFORM"]
 
 [permissions]
 files = "Escribe y lee la caché de la simulación"
+network = "Busca versiones nuevas en GitHub"

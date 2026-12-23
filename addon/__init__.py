@@ -7,6 +7,8 @@ import json
 import math
 import os
 import struct
+import sys
+import textwrap
 import threading
 import time
 import zlib
@@ -18,7 +20,11 @@ from bpy.app.handlers import persistent
 from bpy.props import (BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty,
                        IntProperty, PointerProperty, StringProperty)
 
-API_NEEDED = 9
+from . import updater
+
+API_NEEDED = 10
+FOLDER = os.path.dirname(os.path.abspath(__file__))
+VERSION = updater.installed_version(FOLDER)
 
 try:
     from . import miauyogurt_core as core
@@ -31,6 +37,10 @@ try:
 except Exception as e:  # el módulo nativo no cargó
     core = None
     CORE_ERROR = str(e)
+
+# trabajo largo en marcha: None, "BAKE" (horneando) o "MESH" (mallando la caché). Va aquí y no en
+# la escena: un deshacer o un cambio de escena a mitad del horneado no puede borrarlo
+_BUSY = None
 
 GN_NAME = "MiauYogurt Mallado v6"
 GN_FOAM = "MiauYogurt Espuma v2"
@@ -145,17 +155,17 @@ def migrate_scene(scene):
 
 
 def view_update(self, context):
-    apply_view(context.scene)
+    apply_view(self.id_data)
     if self.mesh_method in SOLVER_MESHES:  # la malla cambia según el modo de vista
-        refresh_result(context.scene)
+        refresh_result(self.id_data)
 
 
 def surf_update(self, context):
-    refresh_result(context.scene)
+    refresh_result(self.id_data)
 
 
 def show_update(self, context):
-    scene = context.scene
+    scene = self.id_data
     meta = read_meta(scene, self.show_cache)
     if meta and self.result:
         ensure_result(scene, meta.get("spacing"))
@@ -213,7 +223,8 @@ class MIAUYOGURT_Settings(bpy.types.PropertyGroup):
                             description="Caja que limita la simulación")
     result: PointerProperty(name="Resultado", type=bpy.types.Object)
     foam_result: PointerProperty(name="Espuma", type=bpy.types.Object)
-    cache_dir: StringProperty(name="Caché", subtype="DIR_PATH", default="//miauyogurt_cache/")
+    cache_dir: StringProperty(name="Caché", subtype="DIR_PATH", default="//miauyogurt_cache/",
+                              options={"ANIMATABLE", "PATH_SUPPORTS_BLEND_RELATIVE"})
     resolution: IntProperty(name="Resolución", default=128, min=16, max=640,
                             description="Celdas en el eje más largo del dominio")
     preview_scale: FloatProperty(name="Escala de vista previa", default=0.5, min=0.2, max=1.0,
@@ -287,7 +298,7 @@ class MIAUYOGURT_Settings(bpy.types.PropertyGroup):
     surf_iters: IntProperty(name="Pulido", default=8, min=0, max=40, update=surf_update,
                             description="Pasadas de suavizado de la malla (Taubin: alisa sin encoger)")
     mesh_on_bake: BoolProperty(name="Mallar al hornear", default=True,
-                               description="Con el método Líquida, genera la malla de cada cuadro mientras hornea el final: "
+                               description="Con los métodos Líquida y splashsurf, genera la malla de cada cuadro mientras hornea el final: "
                                            "luego la reproducción y el render no esperan")
     noise: FloatProperty(name="Ruido", default=0.05, min=0.0, max=1.0, update=mark_version,
                          description="Desorden en la velocidad de lo que emiten las fuentes (fracción de su "
@@ -354,7 +365,6 @@ class MIAUYOGURT_Settings(bpy.types.PropertyGroup):
                           description="Tope de partículas de espuma vivas, en miles")
 
     status: StringProperty(default="")
-    baking: BoolProperty(default=False, options={"SKIP_SAVE"})
 
 
 MIAUYOGURT_Settings.__annotations__.update(material_props())
@@ -437,7 +447,12 @@ def settings(scene):
 # --------------------------------------------------------------------------
 
 def cache_path(scene, kind):
-    base = bpy.path.abspath(settings(scene).cache_dir) or os.path.join(bpy.app.tempdir, "miauyogurt_cache")
+    raw = settings(scene).cache_dir
+    if not raw or (raw.startswith("//") and not bpy.data.filepath):
+        # archivo sin guardar: "//" no apunta a ningún lado (acababa en la carpeta desde la que se abrió Blender)
+        base = os.path.join(bpy.app.tempdir, "miauyogurt_cache")
+    else:
+        base = bpy.path.abspath(raw)
     return os.path.join(base, kind.lower())
 
 
@@ -485,7 +500,7 @@ def load_frame(path):
                     d["flife"] = np.fromfile(f, dtype=np.uint8, count=m)
                     if len(d["flife"]) != m:
                         return None
-                if len(d["pos"]) != n or len(d["vel"]) != n:
+                if any(len(d[k]) != n for k in ("pos", "vel", "color", "mix", "id") if k in d):
                     return None
                 return d
             if head == MAGIC2:
@@ -521,6 +536,12 @@ def _rgba(u8):
 def set_points(me, d, default_color=None):
     """Vuelca un cuadro en una malla de solo vértices, con sus atributos."""
     pos = None if d is None else d.get("pos")
+    # lo que dejó otro cuadro o el mallador y este no trae
+    for name, key in ((A_DROP, None), (A_MIX, "mix"), ("id", "id")):
+        if d is None or d.get(key) is None:
+            a = me.attributes.get(name)
+            if a is not None:
+                me.attributes.remove(a)
     n = 0 if pos is None else len(pos)
     if len(me.vertices) != n or me.edges or me.polygons:
         me.clear_geometry()
@@ -561,7 +582,12 @@ def set_foam_points(me, d):
     me.update()
 
 
-def save_frame(scene, sim, kind, frame):
+def _tmp(path):
+    """Nombre provisional propio de cada hilo: dos no escriben a la vez en el mismo archivo."""
+    return f"{path}.{threading.get_ident()}.tmp"
+
+
+def save_frame(sim, path):
     """Guarda el cuadro recién simulado y devuelve lo mismo que `load_frame`."""
     n = sim.count()
     d = {"pos": np.frombuffer(sim.positions(), dtype="<f4").reshape(-1, 3),
@@ -578,8 +604,7 @@ def save_frame(scene, sim, kind, frame):
         d["fpos"] = np.frombuffer(sim.foam_positions(), dtype="<f4").reshape(-1, 3)
         d["fvel"] = np.frombuffer(sim.foam_velocities(), dtype="<f4").reshape(-1, 3)
         d["fkind"], d["flife"] = np.ascontiguousarray(kl[:, 0]), np.ascontiguousarray(kl[:, 1])
-    path = frame_file(scene, kind, frame)
-    tmp = path + ".tmp"
+    tmp = _tmp(path)
     with open(tmp, "wb") as f:  # escribir aparte y renombrar: nunca queda un cuadro a medias
         f.write(MAGIC + struct.pack("<III", n, m, flags))
         d["pos"].tofile(f)
@@ -679,6 +704,17 @@ def surf_key(params, spacing):
     return zlib.crc32(json.dumps([params, round(float(spacing), 9), MESH_VERSION], sort_keys=True).encode())
 
 
+def native(fn, *args, **kw):
+    """Llama al módulo nativo. Un fallo interno suyo llega como PanicException, que se salta los
+    `except Exception`: aquí se vuelve un error normal."""
+    try:
+        return fn(*args, **kw)
+    except (Exception, KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as e:
+        raise RuntimeError(f"fallo interno del solver: {e}") from None
+
+
 def compute_surface(d, spacing, params, prev=None):
     """Partículas -> malla (no toca bpy: se puede llamar desde otro hilo)."""
     params = dict(params)
@@ -693,8 +729,8 @@ def compute_surface(d, spacing, params, prev=None):
         if not getattr(core, "HAS_SPLASH", False):
             raise RuntimeError("este módulo se compiló sin splashsurf")
         fn = core.splash_surface
-    vb, tb, velb, colb, dropb = fn(
-        pos.tobytes(), None if vel is None else np.ascontiguousarray(vel, dtype="<f4").tobytes(),
+    vb, tb, velb, colb, dropb = native(
+        fn, pos.tobytes(), None if vel is None else np.ascontiguousarray(vel, dtype="<f4").tobytes(),
         None if col is None else np.ascontiguousarray(col, dtype=np.uint8).tobytes(), float(spacing), **params)
     m = {"verts": np.frombuffer(vb, dtype="<f4").reshape(-1, 3),
          "tris": np.frombuffer(tb, dtype="<u4").reshape(-1, 3)}
@@ -712,7 +748,7 @@ def save_surface(path, key, m):
     nv, nt = len(m["verts"]), len(m["tris"])
     nd = len(m["drops"]) if "drops" in m else 0
     flags = (1 if "vel" in m else 0) | (2 if "color" in m else 0) | (4 if nd else 0)
-    tmp = path + ".tmp"
+    tmp = _tmp(path)
     with open(tmp, "wb") as f:
         f.write(MESH_MAGIC + struct.pack("<IIII", key, nv, nt, flags))
         m["verts"].astype("<f4").tofile(f)
@@ -746,7 +782,9 @@ def load_surface(path, key):
                 m["drops"] = np.fromfile(f, dtype="<f4", count=nd * 10).reshape(-1, 10)
                 if len(m["drops"]) != nd:
                     return None
-            if len(m["verts"]) != nv or len(m["tris"]) != nt:
+            if any(len(m[k]) != nv for k in ("verts", "vel", "color") if k in m) or len(m["tris"]) != nt:
+                return None
+            if nt and int(m["tris"].max()) >= nv:  # índices rotos cerrarían Blender
                 return None
             return m
     except (OSError, ValueError, struct.error):
@@ -838,18 +876,21 @@ def wants_surface(s):
     return core is not None and s.mesh_method in SOLVER_MESHES and (rendering() or s.view_mode != "POINTS")
 
 
+def wipe_cache(d, meta=False):
+    """Borra los cuadros y las mallas guardadas de una carpeta de caché (nada más)."""
+    for sub, exts in (("", (".bin", ".tmp")), ("surf", (".mym", ".tmp")), ("surf_fast", (".mym", ".tmp"))):
+        sd = os.path.join(d, sub) if sub else d
+        if not os.path.isdir(sd):
+            continue
+        for fn in os.listdir(sd):
+            if fn.endswith(exts) or (meta and not sub and fn == "meta.json"):
+                os.remove(os.path.join(sd, fn))
+
+
 def start_cache(scene, sim, kind, res):
     d = cache_path(scene, kind)
     os.makedirs(d, exist_ok=True)
-    for fn in os.listdir(d):
-        if fn.endswith((".bin", ".tmp")):
-            os.remove(os.path.join(d, fn))
-    for sub in ("surf", "surf_fast"):
-        sd = os.path.join(d, sub)
-        if os.path.isdir(sd):
-            for fn in os.listdir(sd):
-                if fn.endswith((".mym", ".tmp")):
-                    os.remove(os.path.join(sd, fn))
+    wipe_cache(d)
     spacing = sim.spacing()
     s = settings(scene)
     with open(os.path.join(d, "meta.json"), "w") as f:
@@ -891,7 +932,7 @@ def refresh_result(scene, frame=None):
 @persistent
 def on_frame_change(scene, depsgraph=None):
     try:
-        if not settings(scene).baking and not _RENDERING:
+        if _BUSY != "BAKE" and not _RENDERING:
             refresh_result(scene)
     except Exception as e:
         print("MiauYogurt:", e)
@@ -901,7 +942,7 @@ def on_frame_change(scene, depsgraph=None):
 def on_frame_pre(scene, depsgraph=None):
     """En el render el cuadro se carga antes de evaluar la escena."""
     try:
-        if _RENDERING and not settings(scene).baking:
+        if _RENDERING and _BUSY != "BAKE":
             refresh_result(scene)
     except Exception as e:
         print("MiauYogurt:", e)
@@ -930,10 +971,11 @@ def on_render_done(scene, *_args):
 @persistent
 def on_load(*_args):
     """Al abrir un archivo: convertir parámetros viejos y volver a mostrar la caché."""
+    global _RENDERING
+    _RENDERING = False
     for scene in bpy.data.scenes:
         try:
             s = settings(scene)
-            s.baking = False
             migrate_scene(scene)
             if s.result:
                 refresh_result(scene)
@@ -1376,10 +1418,22 @@ def scene_look(s):
     return PRESETS.get(s.preset, {}).get("look", "AGUA" if s.yield_stress == 0.0 and s.consistency < 0.5 else "CREMA")
 
 
+def usable_result(scene, obj):
+    """El objeto de resultado, de vuelta en la escena si el usuario lo borró (el ajuste lo mantiene
+    vivo en el archivo aunque ya no esté en ninguna escena). None si hay que crear otro."""
+    if obj is None or obj.type != "MESH":
+        return None
+    if scene.objects.get(obj.name) != obj:
+        if obj.users_scene:  # es el de otra escena
+            return None
+        scene.collection.objects.link(obj)
+    return obj
+
+
 def ensure_result(scene, spacing=None):
     s = settings(scene)
-    obj = s.result
-    if obj is None or obj.name not in bpy.data.objects:
+    obj = usable_result(scene, s.result)
+    if obj is None:
         me = bpy.data.meshes.new(RESULT_NAME)
         obj = bpy.data.objects.new(RESULT_NAME, me)
         scene.collection.objects.link(obj)
@@ -1416,8 +1470,8 @@ def ensure_result(scene, spacing=None):
 
 def ensure_foam_result(scene, spacing=None):
     s = settings(scene)
-    obj = s.foam_result
-    if obj is None or obj.name not in bpy.data.objects:
+    obj = usable_result(scene, s.foam_result)
+    if obj is None:
         me = bpy.data.meshes.new(FOAM_NAME)
         obj = bpy.data.objects.new(FOAM_NAME, me)
         scene.collection.objects.link(obj)
@@ -1862,6 +1916,8 @@ def extra_grids(scene):
     s = settings(scene)
     objs = scene_roles(scene)
     n = 0
+    if s.vorticity > 0.0:
+        n += 1
     if s.volume or s.foam or s.flip > 0.0 or any(o.miauyogurt.own_material and o.miauyogurt.flip > 0.0 for o in objs):
         n += 1
     multi = any(o.miauyogurt.role == "SOURCE" and (o.miauyogurt.own_material or o.miauyogurt.visc_scale != 1.0
@@ -1931,12 +1987,73 @@ def backend_kwargs(s):
     return {}
 
 
+def free_memory_mb():
+    """Memoria que el sistema puede dar ahora mismo, en MB (None si no se sabe)."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class Status(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+                    (n, ctypes.c_ulonglong) for n in ("total", "avail", "ptotal", "pavail", "vtotal", "vavail", "ext")]
+            st = Status()
+            st.length = ctypes.sizeof(st)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return st.avail / 1048576.0
+            return None
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1024.0
+    except Exception:
+        pass
+    return None
+
+
+def memory_needed_mb(scene, size, res):
+    """Memoria fija de la simulación (sin contar partículas)."""
+    moving = any(o.miauyogurt.role == "COLLIDER" and o.miauyogurt.animated for o in scene_roles(scene))
+    return core.estimate_memory_mb(tuple(map(float, size)), res, moving, settings(scene).surface_tension > 0.0,
+                                   extra_grids(scene))
+
+
+def check_domain(scene):
+    """Por qué el dominio no sirve, o None."""
+    dom = settings(scene).domain
+    if dom is None:
+        return "Falta el dominio: selecciona una caja y pulsa 'Dominio'"
+    if scene.objects.get(dom.name) != dom:
+        return f"El dominio '{dom.name}' ya no está en la escena: elige otra caja"
+    lo, hi = world_bounds(dom)
+    if dom.type != "MESH" or not np.isfinite(hi - lo).all() or float((hi - lo).min()) < 1e-4:
+        return f"El dominio '{dom.name}' tiene que ser una caja con volumen"
+    return None
+
+
 def prepare_sim(context, preview):
-    """Crea el solver con el dominio, fuentes, colisionadores y campos de la escena.
+    """Crea el solver con lo que hay en la escena. Pase lo que pase, la línea de tiempo
+    vuelve a donde estaba."""
+    global _BUSY
+    scene = context.scene
+    bad = check_domain(scene)
+    if bad:
+        raise RuntimeError(bad)
+    frame0, was = scene.frame_current, _BUSY
+    _BUSY = "BAKE"  # que recorrer la línea de tiempo no cargue ni malle la caché en cada cuadro
+    try:
+        return _prepare_sim(context, preview)
+    finally:
+        try:
+            scene.frame_set(frame0)
+        finally:
+            _BUSY = was
+
+
+def _prepare_sim(context, preview):
+    """El dominio, las fuentes, los colisionadores y los campos de la escena.
     Los objetos animados se leen cuadro a cuadro antes de simular."""
     scene = context.scene
     s = settings(scene)
-    frame0 = scene.frame_current
     scene.frame_set(scene.frame_start)
     depsgraph = context.evaluated_depsgraph_get()
     lo, hi = world_bounds(s.domain)
@@ -1944,8 +2061,13 @@ def prepare_sim(context, preview):
     migrate_scene(scene)
     grav = tuple(scene.gravity) if scene.use_gravity else (0.0, 0.0, 0.0)
     core.request_cancel(False)
-    sim = core.Solver(
-        tuple(map(float, lo)), tuple(map(float, hi - lo)), res,
+    need, free = memory_needed_mb(scene, _size, res), free_memory_mb()
+    if free is not None and need > 0.9 * free:
+        # sin esto, el sistema mata a Blender al quedarse sin memoria
+        raise RuntimeError(f"No cabe en la memoria: pide {need / 1024:.1f} GB y hay {free / 1024:.1f} GB libres. "
+                           f"Baja la resolución o achica el dominio")
+    sim = native(
+        core.Solver, tuple(map(float, lo)), tuple(map(float, hi - lo)), res,
         sound_speed=s.sound_speed, gravity=grav, cfl=s.cfl, threads=s.threads, impact_damping=s.impact_damping,
         surface_tension=s.surface_tension, adaptive_sound=s.adaptive_sound,
         # la vista previa usa la celda del final para las capas pegadas a las paredes
@@ -1981,7 +2103,9 @@ def prepare_sim(context, preview):
         if not o.animated and looks_animated(obj):
             o.animated = True  # se animó después de asignarle el rol
         tris = world_tris(obj, depsgraph)
-        if not tris:
+        if not tris and not o.animated:
+            if o.role == "SOURCE":
+                raise RuntimeError(explain_empty_source(obj, tris, spacing, preview, lo, hi, depsgraph))
             continue
         if o.role == "COLLIDER":
             kw = dict(margin=o.col_margin, narrow=o.narrow)
@@ -2010,12 +2134,20 @@ def prepare_sim(context, preview):
                     start = max(start, f_s)
                     scene.frame_set(scene.frame_start)
                     depsgraph = context.evaluated_depsgraph_get()
+            if tris:
+                w = np.frombuffer(tris, dtype="<f4").reshape(-1, 3)
+                if np.any(w.max(axis=0) < lo) or np.any(w.min(axis=0) > hi):
+                    if not o.animated:
+                        raise RuntimeError(f"La fuente '{obj.name}' está fuera del dominio")
+                    SOURCE_WARNINGS.append(f"'{obj.name}' no entra al dominio en ningún cuadro: no soltará nada")
+                if float(np.prod((w.max(axis=0) - w.min(axis=0)) / spacing, dtype=np.float64)) > 3.0e8:
+                    raise RuntimeError(f"La fuente '{obj.name}' es enorme para esta resolución: "
+                                       f"achícala o baja la resolución")
             fluid = -1
             if o.own_material:
                 try:
                     fluid = sim.add_material(**material_kwargs(o))
                 except ValueError:
-                    scene.frame_set(frame0)
                     raise RuntimeError(f"Demasiados fluidos distintos: caben {core.MAX_FLUIDS} "
                                        f"(contando el de la escena). Sobra el de '{obj.name}'")
             axis = AXES.get(o.launch_axis, (0.0, 0.0, 0.0))
@@ -2028,12 +2160,9 @@ def prepare_sim(context, preview):
                     spread=o.launch_spread, inherit=o.inherit if o.animated else 0.0,
                     viscosity=o.visc_scale, yield_scale=o.yield_scale, fluid=fluid)
             except ValueError as e:
-                scene.frame_set(frame0)
                 raise RuntimeError(str(e))
             if n == 0:
-                msg = explain_empty_source(obj, tris, spacing, preview, lo, hi, depsgraph)
-                scene.frame_set(frame0)
-                raise RuntimeError(msg)
+                raise RuntimeError(explain_empty_source(obj, tris, spacing, preview, lo, hi, depsgraph))
             if n < 30:
                 SOURCE_WARNINGS.append(f"'{obj.name}' solo da {n} partículas: se verá como gotitas sueltas "
                                        f"(agrándala o sube la resolución)")
@@ -2042,7 +2171,6 @@ def prepare_sim(context, preview):
             if o.animated:
                 moving_src.append((obj, sid))
     if n_src == 0 or n_pts == 0:
-        scene.frame_set(frame0)
         raise RuntimeError("No hay fuentes: marca al menos un objeto como Fuente")
 
     # leer la animación: un cuadro extra al final para la velocidad del último
@@ -2052,8 +2180,6 @@ def prepare_sim(context, preview):
         was = [m.show_viewport for m in mods]
         for m in mods:
             m.show_viewport = False
-        was_baking = s.baking
-        s.baking = True  # que el handler no recargue la caché mientras recorremos
         try:
             for f in range(scene.frame_start, scene.frame_end + 2):
                 scene.frame_set(f)
@@ -2062,9 +2188,8 @@ def prepare_sim(context, preview):
                     if rigid:
                         sim.set_collider_matrix(cid, f, mat_cols(obj.evaluated_get(dg).matrix_world))
                         continue
-                    t = world_tris(obj, dg)
-                    if t:
-                        sim.set_collider_pose(cid, f, t)
+                    # vacío = en ese cuadro el objeto no tiene caras: deja de chocar
+                    sim.set_collider_pose(cid, f, world_tris(obj, dg))
                 for obj, sid in moving_src:
                     sim.set_source_pose(sid, f, mat_cols(obj.evaluated_get(dg).matrix_world))
                 # los campos: un cuadro vacío apaga el campo cuando deja de actuar
@@ -2073,11 +2198,8 @@ def prepare_sim(context, preview):
                 data = np.ascontiguousarray(np.concatenate(pts), dtype="<f4").tobytes() if pts else b""
                 sim.add_field_frame(f, data)
         finally:
-            s.baking = was_baking
             for m, w in zip(mods, was):
                 m.show_viewport = w
-    scene.frame_set(frame0)
-
     return sim, res, n_src, n_col
 
 
@@ -2097,8 +2219,8 @@ class MIAUYOGURT_OT_set_role(bpy.types.Operator):
         s = settings(context.scene)
         if self.role == "DOMAIN":
             obj = context.active_object
-            if obj is None:
-                self.report({"ERROR"}, "Selecciona una caja")
+            if obj is None or obj.type != "MESH":
+                self.report({"ERROR"}, "Selecciona una caja (una malla)")
                 return {"CANCELLED"}
             s.domain = obj
             obj.display_type = "WIRE"
@@ -2171,34 +2293,93 @@ class MIAUYOGURT_OT_add_field(bpy.types.Operator):
 
 
 class BakeRun:
-    """El horneado, cuadro a cuadro: lo usan el operador (con interfaz) y las pruebas sin ella."""
+    """El horneado, cuadro a cuadro: lo usan el operador (con interfaz) y las pruebas sin ella.
+    Todo lo que necesita se anota al empezar: cambiar de escena, el rango de cuadros o la carpeta
+    a mitad del horneado no lo desvía."""
 
     def __init__(self, context, preview):
         scene = context.scene
         s = settings(scene)
-        self.scene, self.preview = scene, preview
+        self.scene_name, self.preview = scene.name, preview
         self.sim, self.res, self.n_src, self.n_col = prepare_sim(context, preview)
         self.kind = "PREVIEW" if preview else "FINAL"
-        spacing = start_cache(scene, self.sim, self.kind, self.res)
-        ensure_result(scene, spacing)
+        self.spacing = start_cache(scene, self.sim, self.kind, self.res)
+        self.dir = cache_path(scene, self.kind)
+        ensure_result(scene, self.spacing)
         if s.foam:
-            ensure_foam_result(scene, spacing)
+            ensure_foam_result(scene, self.spacing)
         s.show_cache = self.kind
-        self.frame = scene.frame_start
+        self.frame_start = self.frame = scene.frame_start
         self.frame_end = scene.frame_end
         self.frame_dt = scene.render.fps_base / scene.render.fps
         self.substeps = 0
         self.last_ms = 0.0
+        self.prev = None  # el cuadro anterior, para el suavizado en el tiempo
+        self.mesh_error = None
+
+    @property
+    def scene(self):
+        """Se busca por nombre: un deshacer cambia los datos de sitio y la referencia vieja no vale."""
+        return bpy.data.scenes.get(self.scene_name)
 
     def step(self):
         """Simula el cuadro en curso (se puede llamar desde otro hilo)."""
         t = time.perf_counter()
-        self.substeps = self.sim.step_frame(self.frame, self.frame_dt)
+        self.substeps = native(self.sim.step_frame, self.frame, self.frame_dt)
         self.last_ms = (time.perf_counter() - t) * 1000.0
 
     def save(self):
         """Guarda el cuadro simulado; devuelve sus datos."""
-        return save_frame(self.scene, self.sim, self.kind, self.frame)
+        return save_frame(self.sim, os.path.join(self.dir, f"{self.frame:05d}.bin"))
+
+    def mesh_job(self, d):
+        """Lo que hace falta para mallar este cuadro en otro hilo, o None si no se malla al hornear."""
+        scene = self.scene
+        prev, self.prev = self.prev, d
+        if scene is None or self.preview:
+            return None
+        s = settings(scene)
+        if not s.mesh_on_bake or s.mesh_method not in SOLVER_MESHES:
+            return None
+        params = surf_params(s)
+        return (os.path.join(self.dir, "surf", f"{self.frame:05d}.mym"), surf_key(params, self.spacing), d,
+                self.spacing, params, prev)
+
+    def mesh(self, job):
+        """Malla un cuadro. Si falla, la simulación sigue: la malla se puede rehacer después."""
+        try:
+            build_surface_file(*job)
+        except BaseException as e:
+            self.mesh_error = e
+            print("MiauYogurt: no se pudo mallar un cuadro:", e)
+
+
+class Worker:
+    """Una tarea en otro hilo. No guarda nada de Blender: sigue siendo válida aunque el operador
+    desaparezca (al abrir otro archivo, por ejemplo)."""
+
+    def __init__(self, fn):
+        self.error = None
+
+        def work():
+            try:
+                fn()
+            except BaseException as e:  # un fallo interno de Rust llega como PanicException, que no es Exception
+                self.error = e
+
+        self.thread = threading.Thread(target=work, daemon=True)
+        self.thread.start()
+
+    def alive(self):
+        return self.thread.is_alive()
+
+
+def redraw(*types):
+    wm = bpy.context.window_manager
+    for win in wm.windows if wm else ():
+        for area in win.screen.areas:
+            if not types or area.type in types:
+                area.tag_redraw()
 
 
 class MIAUYOGURT_OT_bake(bpy.types.Operator):
@@ -2208,102 +2389,144 @@ class MIAUYOGURT_OT_bake(bpy.types.Operator):
     preview: BoolProperty(default=False)
 
     _timer = None
-    _thread = None
-    _error = None
+    _job = None
     _cancel = False
+    _last = False
     _last_ui = 0.0
 
-    def _start_frame(self, mesh_job=None):
-        run = self.run
-
-        def work():
-            try:
-                if mesh_job is not None:
-                    build_surface_file(*mesh_job)
-                run.step()
-            except Exception as e:
-                self._error = e
-
-        self._thread = threading.Thread(target=work, daemon=True)
-        self._thread.start()
-
-    def invoke(self, context, event):
+    def _begin(self, context):
+        """Comprueba y prepara. Devuelve el horneado, o None si no se puede (ya avisado)."""
+        scene = context.scene
         if core is None:
             self.report({"ERROR"}, "No cargó el módulo nativo: " + CORE_ERROR)
-            return {"CANCELLED"}
-        scene = context.scene
-        s = settings(scene)
-        if s.baking:
-            self.report({"WARNING"}, "Ya se está horneando")
-            return {"CANCELLED"}
-        if s.domain is None:
-            self.report({"ERROR"}, "Falta el dominio: selecciona una caja y pulsa 'Dominio'")
-            return {"CANCELLED"}
-        if scene.frame_end < scene.frame_start:
+        elif _BUSY:
+            self.report({"WARNING"}, "Ya se está horneando o mallando: espera a que termine")
+        elif not bpy.app.background and rendering():
+            self.report({"WARNING"}, "Espera a que termine el render")
+        elif scene.frame_end < scene.frame_start:
             self.report({"ERROR"}, "El rango de cuadros está vacío")
+        else:
+            try:
+                run = BakeRun(context, self.preview)
+            except (RuntimeError, MemoryError, ValueError) as e:
+                self.report({"ERROR"}, str(e) or "No se pudo preparar la simulación (¿memoria insuficiente?)")
+                return None
+            except OSError as e:
+                self.report({"ERROR"}, f"No se puede escribir en la carpeta de caché: {e}")
+                return None
+            for w in SOURCE_WARNINGS:
+                self.report({"WARNING"}, w)
+            if not bpy.data.filepath and settings(scene).cache_dir.startswith("//"):
+                self.report({"WARNING"}, "El archivo no está guardado: la simulación se perderá al cerrar Blender. "
+                                         "Guárdalo antes del horneado final")
+            return run
+        return None
+
+    def execute(self, context):
+        """Sin interfaz (scripts, `blender -b`): hornea de un tirón y espera."""
+        global _BUSY
+        run = self._begin(context)
+        if run is None:
             return {"CANCELLED"}
-        self._cancel = False
-        self._error = None
+        _BUSY = "BAKE"
         try:
-            self.run = BakeRun(context, self.preview)
-        except (RuntimeError, MemoryError, ValueError) as e:
-            self.report({"ERROR"}, str(e) or "No se pudo preparar la simulación (¿memoria insuficiente?)")
+            while True:
+                run.step()
+                job = run.mesh_job(run.save())
+                if job is not None:
+                    run.mesh(job)
+                if run.frame >= run.frame_end:
+                    break
+                run.frame += 1
+        except (OSError, RuntimeError, ValueError) as e:
+            self.report({"ERROR"}, f"Error en el cuadro {run.frame}: {e}")
             return {"CANCELLED"}
-        run = self.run
-        s.baking = True
+        finally:
+            _BUSY = None
+        refresh_result(context.scene)
+        return {"FINISHED"}
+
+    def invoke(self, context, event):
+        global _BUSY
+        run = self._begin(context)
+        if run is None:
+            return {"CANCELLED"}
+        self.run = run
+        self._cancel = self._last = False
+        _BUSY = "BAKE"
         self.t0 = time.perf_counter()
-        s.status = (f"{'Vista previa' if self.preview else 'Final'}: {run.n_src} fuente(s), {run.n_col} colisionador(es), "
-                    f"resolución {run.res} · {run.sim.memory_mb():.0f} MB")
-        for w in SOURCE_WARNINGS:
-            self.report({"WARNING"}, w)
-        self._start_frame()
+        settings(context.scene).status = (
+            f"{'Vista previa' if self.preview else 'Final'}: {run.n_src} fuente(s), {run.n_col} colisionador(es), "
+            f"resolución {run.res} · {run.sim.memory_mb():.0f} MB")
+        self._job = Worker(run.step)
         wm = context.window_manager
         self._timer = wm.event_timer_add(0.02, window=context.window)
         wm.modal_handler_add(self)
-        wm.progress_begin(scene.frame_start, scene.frame_end)
+        wm.progress_begin(run.frame_start, run.frame_end)
         return {"RUNNING_MODAL"}
 
-    def _finish(self, context, msg, level="INFO"):
-        scene = context.scene
-        s = settings(scene)
-        s.baking = False
-        s.status = msg
-        self.run = None  # liberar la memoria de la simulación
+    def _stop(self, context):
+        """Suelta el temporizador, la memoria de la simulación y el estado de ocupado."""
+        global _BUSY
+        _BUSY = None
+        self.run = None
         core.request_cancel(False)
         wm = context.window_manager
         if self._timer:
             wm.event_timer_remove(self._timer)
+            self._timer = None
         wm.progress_end()
-        refresh_result(scene)
-        for area in context.screen.areas:
-            area.tag_redraw()
+
+    def cancel(self, context):
+        """Blender cierra el operador (se abrió otro archivo o se cierra el programa)."""
+        core.request_cancel(True)
+        if self._job:
+            self._job.thread.join(20.0)
+        self._stop(context)
+
+    def _finish(self, context, msg, level="INFO"):
+        scene = self.run.scene
+        if self.run.mesh_error is not None:
+            msg += f" · algunas mallas fallaron ({self.run.mesh_error}); usa 'Generar mallas'"
+            level = "WARNING" if level == "INFO" else level
+        self._stop(context)
+        if scene is not None:
+            settings(scene).status = msg
+            refresh_result(scene)
+        redraw()
         self.report({level}, msg)
 
     def modal(self, context, event):
         if event.type == "ESC" and event.value == "PRESS":
             self._cancel = True
             core.request_cancel(True)  # corta el cuadro en curso en el siguiente subpaso
+            return {"RUNNING_MODAL"}
         if event.type != "TIMER":
             return {"PASS_THROUGH"}
-        scene = context.scene
-        s = settings(scene)
         run = self.run
-        if self._thread and self._thread.is_alive():
+        scene = run.scene
+        if scene is None:  # borraron o renombraron la escena
+            self._cancel = True
+            core.request_cancel(True)
+        if self._job.alive():
             # cuadros largos: mostrar el avance dentro del cuadro
             now = time.perf_counter()
-            if now - self._last_ui > 0.5:
+            if scene is not None and not self._last and now - self._last_ui > 0.5:
                 self._last_ui = now
-                s.status = (f"Cuadro {run.frame}/{run.frame_end} · simulando {core.progress() * 100:.0f} %")
-                for area in context.screen.areas:
-                    if area.type == "VIEW_3D":
-                        area.tag_redraw()
+                settings(scene).status = (f"Cuadro {run.frame}/{run.frame_end} · "
+                                          f"simulando {core.progress() * 100:.0f} %")
+                redraw("VIEW_3D")
             return {"PASS_THROUGH"}
-        if self._error is not None:
-            self._finish(context, f"Error en el cuadro {run.frame}: {self._error}", "ERROR")
+        if self._last:  # solo faltaba la malla del último cuadro
+            return self._done(context)
+        if self._job.error is not None:
+            self._finish(context, f"Error en el cuadro {run.frame}: {self._job.error}", "ERROR")
             return {"CANCELLED"}
         if self._cancel:
             # el cuadro interrumpido quedó a medias: no se guarda
-            self._finish(context, f"Detenido: guardado hasta el cuadro {run.frame - 1}", "WARNING")
+            done = run.frame - run.frame_start
+            self._finish(context, f"Detenido: guardado hasta el cuadro {run.frame - 1}" if done
+                         else "Detenido antes de terminar el primer cuadro", "WARNING")
             return {"CANCELLED"}
 
         # guardar el cuadro recién simulado
@@ -2312,39 +2535,41 @@ class MIAUYOGURT_OT_bake(bpy.types.Operator):
         except OSError as e:
             self._finish(context, f"No se pudo escribir la caché: {e}", "ERROR")
             return {"CANCELLED"}
-        if s.follow and s.result:
+        s = settings(scene)
+        if s.follow and s.result and not rendering():
             show_frame(scene, d)
             scene.frame_current = run.frame
         context.window_manager.progress_update(run.frame)
-        done = run.frame - scene.frame_start + 1
+        done = run.frame - run.frame_start + 1
         left = (time.perf_counter() - self.t0) / done * (run.frame_end - run.frame)
         foam = f" · {len(d['fpos']):,} de espuma" if d.get("fpos") is not None else ""
         s.status = (f"Cuadro {run.frame}/{run.frame_end} · {len(d['pos']):,} partículas{foam} · "
                     f"{run.substeps} subpasos · {run.last_ms / 1000:.2f} s · faltan ~{left / 60:.1f} min")
-        for area in context.screen.areas:
-            if area.type in {"VIEW_3D", "PROPERTIES"}:
-                area.tag_redraw()
+        redraw("VIEW_3D", "PROPERTIES")
 
-        job = None
-        if (s.mesh_on_bake and s.mesh_method in SOLVER_MESHES and not self.preview and core is not None):
-            meta = read_meta(scene, run.kind)
-            if meta:
-                params = surf_params(s)
-                job = (surf_file(scene, run.kind, run.frame), surf_key(params, meta["spacing"]), d,
-                       meta["spacing"], params, getattr(self, "_prev_d", None))
-        self._prev_d = d
+        job = run.mesh_job(d)
         if run.frame >= run.frame_end:
-            if job is not None:
-                try:
-                    build_surface_file(*job)
-                except Exception as e:
-                    print("MiauYogurt: no se pudo mallar el último cuadro:", e)
-            mins = (time.perf_counter() - self.t0) / 60
-            self._finish(context, f"Listo: {run.frame_end - scene.frame_start + 1} cuadros en {mins:.1f} min")
-            return {"FINISHED"}
+            if job is None:
+                return self._done(context)
+            self._last = True
+            s.status = "Mallando el último cuadro"
+            self._job = Worker(lambda: run.mesh(job))
+            return {"PASS_THROUGH"}
         run.frame += 1
-        self._start_frame(job)
+
+        def work():
+            if job is not None:
+                run.mesh(job)
+            run.step()
+
+        self._job = Worker(work)
         return {"PASS_THROUGH"}
+
+    def _done(self, context):
+        run = self.run
+        mins = (time.perf_counter() - self.t0) / 60
+        self._finish(context, f"Listo: {run.frame_end - run.frame_start + 1} cuadros en {mins:.1f} min")
+        return {"FINISHED"}
 
 
 class MIAUYOGURT_OT_build_meshes(bpy.types.Operator):
@@ -2354,118 +2579,153 @@ class MIAUYOGURT_OT_build_meshes(bpy.types.Operator):
                       "(Esc para detener). Luego la reproducción y el render van directos")
 
     _timer = None
-    _thread = None
-    _error = None
+    _job = None
 
-    def invoke(self, context, event):
-        if core is None:
-            self.report({"ERROR"}, "No cargó el módulo nativo: " + CORE_ERROR)
-            return {"CANCELLED"}
+    def _begin(self, context):
         scene = context.scene
         s = settings(scene)
-        if s.baking:
-            self.report({"WARNING"}, "Espera a que termine el horneado")
-            return {"CANCELLED"}
+        if core is None:
+            self.report({"ERROR"}, "No cargó el módulo nativo: " + CORE_ERROR)
+            return False
+        if _BUSY:
+            self.report({"WARNING"}, "Ya se está horneando o mallando: espera a que termine")
+            return False
+        if s.mesh_method not in SOLVER_MESHES:
+            self.report({"WARNING"}, "Este método de mallado lo hacen los nodos: no hay mallas que guardar")
+            return False
         meta = read_meta(scene, s.show_cache)
         if not meta:
             self.report({"ERROR"}, "No hay caché que mallar")
-            return {"CANCELLED"}
-        self.kind = s.show_cache
+            return False
+        self.scene_name = scene.name
+        self.dir = cache_path(scene, s.show_cache)
         self.spacing = meta["spacing"]
         self.params = surf_params(s)
         self.key = surf_key(self.params, self.spacing)
         self.frames = [f for f in range(scene.frame_start, scene.frame_end + 1)
-                       if os.path.exists(frame_file(scene, self.kind, f))]
+                       if os.path.exists(os.path.join(self.dir, f"{f:05d}.bin"))]
         if not self.frames:
             self.report({"ERROR"}, "La caché está vacía")
-            return {"CANCELLED"}
+            return False
         self.i = 0
-        self.done = 0
+        self.count = [0]
         self.t0 = time.perf_counter()
-        self._start(scene)
+        return True
+
+    def _task(self):
+        """La tarea del cuadro en curso (sin nada de Blender)."""
+        f, d_, key, spacing, params, count = (self.frames[self.i], self.dir, self.key, self.spacing, self.params,
+                                              self.count)
+        path = os.path.join(d_, "surf", f"{f:05d}.mym")
+        src, before = os.path.join(d_, f"{f:05d}.bin"), os.path.join(d_, f"{f - 1:05d}.bin")
+
+        def work():
+            try:
+                fresh = os.path.getmtime(path) >= os.path.getmtime(src) and load_surface(path, key) is not None
+            except OSError:
+                fresh = False
+            if fresh:
+                return
+            d = load_frame(src)
+            if d is None:
+                return
+            prev = load_frame(before) if params.get("temporal", 0.0) > 0.0 and os.path.exists(before) else None
+            build_surface_file(path, key, d, spacing, params, prev)
+            count[0] += 1
+
+        return work
+
+    def execute(self, context):
+        """Sin interfaz: malla todo y espera."""
+        if not self._begin(context):
+            return {"CANCELLED"}
+        try:
+            for self.i in range(len(self.frames)):
+                self._task()()
+        except (OSError, RuntimeError, ValueError) as e:
+            self.report({"ERROR"}, f"Error al mallar el cuadro {self.frames[self.i]}: {e}")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+    def invoke(self, context, event):
+        global _BUSY
+        if not self._begin(context):
+            return {"CANCELLED"}
+        _BUSY = "MESH"
+        self._job = Worker(self._task())
         wm = context.window_manager
         self._timer = wm.event_timer_add(0.05, window=context.window)
         wm.modal_handler_add(self)
         wm.progress_begin(0, len(self.frames))
         return {"RUNNING_MODAL"}
 
-    def _start(self, scene):
-        f = self.frames[self.i]
-        path = surf_file(scene, self.kind, f)
-        src = frame_file(scene, self.kind, f)
-        key, spacing, params = self.key, self.spacing, self.params
-
-        def work():
-            try:
-                try:
-                    fresh = os.path.getmtime(path) >= os.path.getmtime(src) and load_surface(path, key) is not None
-                except OSError:
-                    fresh = False
-                if not fresh:
-                    d = load_frame(src)
-                    if d is not None:
-                        prev = None
-                        if params.get("temporal", 0.0) > 0.0:
-                            pp = src[:-9] + f"{int(src[-9:-4]) - 1:05d}.bin"
-                            prev = load_frame(pp) if os.path.exists(pp) else None
-                        build_surface_file(path, key, d, spacing, params, prev)
-                        self.done += 1
-            except Exception as e:
-                self._error = e
-
-        self._error = None
-        self._thread = threading.Thread(target=work, daemon=True)
-        self._thread.start()
+    def cancel(self, context):
+        global _BUSY
+        _BUSY = None
+        if self._job:
+            self._job.thread.join(20.0)
+        wm = context.window_manager
+        if self._timer:
+            wm.event_timer_remove(self._timer)
+            self._timer = None
+        wm.progress_end()
 
     def _end(self, context, msg, level="INFO"):
-        wm = context.window_manager
-        wm.event_timer_remove(self._timer)
-        wm.progress_end()
-        s = settings(context.scene)
-        s.status = msg
-        refresh_result(context.scene)
+        self.cancel(context)
+        scene = bpy.data.scenes.get(self.scene_name)
+        if scene is not None:
+            settings(scene).status = msg
+            refresh_result(scene)
+        redraw()
         self.report({level}, msg)
 
     def modal(self, context, event):
         if event.type == "ESC" and event.value == "PRESS":
-            if self._thread:
-                self._thread.join()
             self._end(context, f"Mallas detenidas en el cuadro {self.frames[self.i]}", "WARNING")
             return {"CANCELLED"}
-        if event.type != "TIMER" or (self._thread and self._thread.is_alive()):
+        if event.type != "TIMER" or self._job.alive():
             return {"PASS_THROUGH"}
-        if self._error is not None:
-            self._end(context, f"Error al mallar el cuadro {self.frames[self.i]}: {self._error}", "ERROR")
+        if self._job.error is not None:
+            self._end(context, f"Error al mallar el cuadro {self.frames[self.i]}: {self._job.error}", "ERROR")
             return {"CANCELLED"}
         self.i += 1
         context.window_manager.progress_update(self.i)
-        s = settings(context.scene)
         if self.i >= len(self.frames):
-            self._end(context, f"Mallas listas: {self.done} nuevas de {len(self.frames)} cuadros en "
+            self._end(context, f"Mallas listas: {self.count[0]} nuevas de {len(self.frames)} cuadros en "
                                f"{(time.perf_counter() - self.t0) / 60:.1f} min")
             return {"FINISHED"}
         el = time.perf_counter() - self.t0
-        s.status = f"Mallando cuadro {self.frames[self.i]} · faltan ~{el / self.i * (len(self.frames) - self.i) / 60:.1f} min"
-        for area in context.screen.areas:
-            if area.type in {"VIEW_3D", "PROPERTIES"}:
-                area.tag_redraw()
-        self._start(context.scene)
+        scene = bpy.data.scenes.get(self.scene_name)
+        if scene is not None:
+            settings(scene).status = (f"Mallando cuadro {self.frames[self.i]} · "
+                                      f"faltan ~{el / self.i * (len(self.frames) - self.i) / 60:.1f} min")
+        redraw("VIEW_3D", "PROPERTIES")
+        self._job = Worker(self._task())
         return {"PASS_THROUGH"}
 
 
 class MIAUYOGURT_OT_free(bpy.types.Operator):
     bl_idname = "miauyogurt.free"
     bl_label = "Borrar caché"
+    bl_description = "Borra los cuadros simulados y sus mallas. No se puede deshacer"
     bl_options = {"REGISTER"}
     kind: EnumProperty(items=[("PREVIEW", "Vista previa", ""), ("FINAL", "Final", "")])
 
+    @classmethod
+    def poll(cls, context):
+        return _BUSY is None
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
     def execute(self, context):
-        d = cache_path(context.scene, self.kind)
-        if os.path.isdir(d):
-            for fn in os.listdir(d):
-                if fn.endswith((".bin", ".tmp")) or fn == "meta.json":
-                    os.remove(os.path.join(d, fn))
-        refresh_result(context.scene)
+        try:
+            wipe_cache(cache_path(context.scene, self.kind), meta=True)
+        except OSError as e:
+            self.report({"ERROR"}, f"No se pudo borrar todo: {e}")
+            return {"CANCELLED"}
+        finally:
+            refresh_result(context.scene)
         return {"FINISHED"}
 
 
@@ -2547,6 +2807,10 @@ class MIAUYOGURT_PT_main(bpy.types.Panel):
             box.label(text="No cargó el solver nativo", icon="ERROR")
             for i in range(0, min(len(CORE_ERROR), 240), 60):
                 box.label(text=CORE_ERROR[i:i + 60])
+        if UPD["state"] == "DONE":
+            box = lay.box()
+            box.alert = True
+            box.label(text=f"Se instaló la {UPD['version']}: reinicia Blender", icon="FILE_REFRESH")
         col = lay.column(align=True)
         col.label(text="Escena")
         row = col.row(align=True)
@@ -2737,12 +3001,8 @@ class MIAUYOGURT_PT_bake(bpy.types.Panel):
             info.label(text=f"Pasa por aberturas desde ~{1.2 * dx * 1000:.0f} mm")
             info.label(text=f"Capas finas desde ~{0.5 * dx * 1000:.1f} mm de grosor")
             if core is not None:
-                sz = tuple(map(float, size))
-                moving = any(o.miauyogurt.role == "COLLIDER" and o.miauyogurt.animated for o in scene.objects)
-                ten = s.surface_tension > 0.0
-                extra = extra_grids(scene)
-                mem = core.estimate_memory_mb(sz, s.resolution, moving, ten, extra)
-                memp = core.estimate_memory_mb(sz, resp, moving, ten, extra)
+                mem = memory_needed_mb(scene, size, s.resolution)
+                memp = memory_needed_mb(scene, size, resp)
                 row = info.row()
                 row.alert = mem > 3000
                 row.label(text=f"Memoria fija: {mem:.0f} MB (vista previa {memp:.0f} MB)", icon="MEMORY")
@@ -2751,7 +3011,7 @@ class MIAUYOGURT_PT_bake(bpy.types.Panel):
         r.prop(scene, "frame_end", text="Hasta")
         lay.prop(s, "follow")
         col = lay.column(align=True)
-        col.enabled = not s.baking
+        col.enabled = _BUSY is None
         col.scale_y = 1.3
         col.operator("miauyogurt.bake", text="Vista previa", icon="PLAY").preview = True
         col.operator("miauyogurt.bake", text="Hornear final", icon="RENDER_ANIMATION").preview = False
@@ -2759,7 +3019,7 @@ class MIAUYOGURT_PT_bake(bpy.types.Panel):
             box = lay.box()
             for line in s.status.split(" · "):
                 box.label(text=line)
-            if s.baking:
+            if _BUSY:
                 box.label(text="Esc para detener", icon="INFO")
         r = lay.row(align=True)
         r.operator("miauyogurt.free", text="Borrar vista previa").kind = "PREVIEW"
@@ -2838,6 +3098,136 @@ class MIAUYOGURT_PT_result(bpy.types.Panel):
         col.label(text=f"espuma: velocity, {A_KIND}, {A_LIFE}")
 
 
+# --------------------------------------------------------------------------
+# Actualizaciones
+# --------------------------------------------------------------------------
+
+# state: IDLE, WORK (buscando o bajando), READY (bajada, falta ponerla), DONE (falta reiniciar)
+UPD = {"state": "IDLE", "msg": "", "progress": 0.0, "version": "", "names": (), "stop": False}
+
+
+def _update_work(blender):
+    """En otro hilo: busca, baja, comprueba y deja los archivos listos junto a los actuales."""
+    try:
+        plat = updater.platform_id()
+        ver, size, sha, url = updater.check(plat)
+        have = updater.installed_version(FOLDER)
+        if not updater.is_newer(ver, have):
+            UPD.update(state="IDLE", msg=f"Ya tienes la última versión ({have})")
+            return
+        UPD.update(version=ver, msg=f"Bajando la {ver}")
+        data = updater.download(url, size, lambda p: UPD.update(progress=p), lambda: UPD["stop"])
+        files = updater.unpack(data, size, sha, ver, plat, blender)
+        UPD["msg"] = f"Comprobando la {ver}"
+        updater.prepare(FOLDER, files, ver, plat)
+        UPD.update(names=tuple(files), state="READY")
+    except updater.UpdateError as e:
+        UPD.update(state="IDLE", msg=str(e))
+    except Exception as e:
+        print("MiauYogurt: error al actualizar:", repr(e))
+        UPD.update(state="IDLE", msg=f"No se pudo actualizar: {e}")
+
+
+def start_update():
+    if UPD["state"] != "IDLE":
+        return
+    UPD.update(state="WORK", msg="Buscando actualizaciones", progress=0.0, stop=False)
+    threading.Thread(target=_update_work, args=(tuple(bpy.app.version),), daemon=True).start()
+    if not bpy.app.timers.is_registered(_update_tick):
+        bpy.app.timers.register(_update_tick, first_interval=0.3)
+
+
+def _update_tick():
+    """En el hilo de Blender: enseña el avance y pone los archivos cuando no hay nada en marcha."""
+    redraw("VIEW_3D", "PREFERENCES")
+    st = UPD["state"]
+    if st == "WORK":
+        return 0.3
+    if st == "READY":
+        if _BUSY or rendering():
+            UPD["msg"] = f"La {UPD['version']} se instala al terminar lo que está en marcha"
+            return 2.0
+        try:
+            updater.swap(FOLDER, UPD["names"])
+            UPD.update(state="DONE", msg=f"Se instaló la {UPD['version']}. Cierra y vuelve a abrir Blender")
+        except updater.UpdateError as e:
+            UPD.update(state="IDLE", msg=str(e))
+        print("MiauYogurt:", UPD["msg"])
+    redraw("VIEW_3D", "PREFERENCES")
+    return None
+
+
+def _auto_update():
+    """Una vez por sesión, al abrir Blender."""
+    ad = bpy.context.preferences.addons.get(__package__)
+    if bpy.app.online_access and (ad is None or ad.preferences is None or ad.preferences.auto_update):
+        start_update()
+
+
+class MIAUYOGURT_OT_update(bpy.types.Operator):
+    bl_idname = "miauyogurt.update"
+    bl_label = "Buscar actualizaciones"
+    bl_description = "Busca una versión nueva en GitHub y, si la hay, la instala"
+
+    @classmethod
+    def poll(cls, context):
+        return UPD["state"] == "IDLE"
+
+    def execute(self, context):
+        if not bpy.app.online_access:
+            UPD["msg"] = "Blender no tiene permiso de usar internet"
+            self.report({"ERROR"}, "Activa Preferencias → Sistema → Red → Permitir acceso en línea")
+            return {"CANCELLED"}
+        start_update()
+        return {"FINISHED"}
+
+
+def draw_update(lay):
+    lay.operator("miauyogurt.update", icon="FILE_REFRESH")
+    if UPD["msg"]:
+        if UPD["state"] == "WORK" and UPD["progress"] > 0.0:
+            lay.progress(factor=UPD["progress"], text=UPD["msg"])
+        else:
+            box = lay.box().column(align=True)
+            for line in textwrap.wrap(UPD["msg"], 42):
+                box.label(text=line)
+
+
+class MIAUYOGURT_AP_prefs(bpy.types.AddonPreferences):
+    bl_idname = __package__
+
+    auto_update: BoolProperty(name="Actualizar solo", default=True,
+                              description="Al abrir Blender busca una versión nueva y la instala; se usa desde el "
+                                          "siguiente arranque. Necesita 'Permitir acceso en línea'")
+
+    def draw(self, context):
+        self.layout.label(text=f"Versión {VERSION}")
+        self.layout.prop(self, "auto_update")
+        draw_update(self.layout)
+
+
+class MIAUYOGURT_PT_update(bpy.types.Panel):
+    bl_label = "Actualizaciones"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "MiauYogurt"
+    bl_parent_id = "MIAUYOGURT_PT_main"
+    bl_order = 100
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        lay = self.layout
+        lay.label(text=f"Versión {VERSION}")
+        ad = context.preferences.addons.get(__package__)
+        if ad is not None and ad.preferences is not None:
+            lay.prop(ad.preferences, "auto_update")
+        if not bpy.app.online_access:
+            box = lay.box().column(align=True)
+            box.label(text="Blender está sin internet. Actívalo en", icon="INTERNET_OFFLINE")
+            box.label(text="Preferencias → Sistema → Red")
+        draw_update(lay)
+
+
 HANDLERS = (
     (bpy.app.handlers.frame_change_pre, on_frame_pre),
     (bpy.app.handlers.render_init, on_render_init),
@@ -2851,7 +3241,12 @@ classes = (
     MIAUYOGURT_OT_reset_mesher, MIAUYOGURT_OT_use_material, MIAUYOGURT_OT_build_meshes,
     MIAUYOGURT_PT_main, MIAUYOGURT_PT_material, MIAUYOGURT_PT_advanced, MIAUYOGURT_PT_water,
     MIAUYOGURT_PT_fields, MIAUYOGURT_PT_bake, MIAUYOGURT_PT_result,
+    MIAUYOGURT_AP_prefs, MIAUYOGURT_OT_update, MIAUYOGURT_PT_update,
 )
+
+
+def _first_load():
+    on_load()
 
 
 def register():
@@ -2867,7 +3262,10 @@ def register():
         if fn not in lst:
             lst.append(fn)
     # archivo ya abierto al activar o actualizar el addon
-    bpy.app.timers.register(lambda: on_load() and None, first_interval=0.5)
+    bpy.app.timers.register(_first_load, first_interval=0.5)
+    updater.clean(FOLDER)
+    if not bpy.app.background:
+        bpy.app.timers.register(_auto_update, first_interval=4.0)
 
 
 def unregister():
@@ -2878,8 +3276,14 @@ def unregister():
     for lst, fn in HANDLERS:
         if fn in lst:
             lst.remove(fn)
+    global _BUSY
+    for fn in (_first_load, _auto_update, _update_tick):
+        if bpy.app.timers.is_registered(fn):
+            bpy.app.timers.unregister(fn)
+    UPD["stop"] = True
     if core is not None:
         core.request_cancel(True)  # si quedaba un horneado en marcha, que termine
+    _BUSY = None
     del bpy.types.Object.miauyogurt
     del bpy.types.Scene.miauyogurt
     for c in reversed(classes):
